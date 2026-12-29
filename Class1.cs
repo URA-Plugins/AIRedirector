@@ -110,6 +110,8 @@ namespace AIRedirector
 
             manager.AddProcess(process);
             process.BeginOutputReadLine();
+            // 只排空 stderr，防止管道写满阻塞 AI，不混入 stdout 解析。
+            process.BeginErrorReadLine();
         }
 
         void HandleOutput(string? line, bool applyToLegend = false)
