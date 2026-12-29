@@ -1,257 +1,478 @@
-using System;
+﻿using System;
 using System.Diagnostics;
-using System.IO.Compression;
-using System.Text;
-using Newtonsoft.Json.Linq;
-using Spectre.Console;
-using UmamusumeResponseAnalyzer;
+using System.Runtime.CompilerServices;
+using System.Threading.Channels;
+using Gallop;
+using Terminal.Gui.App;
+using Terminal.Gui.ViewBase;
+using Terminal.Gui.Views;
 using UmamusumeResponseAnalyzer.Plugin;
 
 namespace AIRedirector
 {
     public class AIRedirector : IPlugin
     {
-        [PluginDescription("转发AI的输出到控制台")]
-        public string Name => "AIRedirector";
-        public string Author => "离披";
-        public string[] Targets => [];
+        const int ProcessExitWaitMilliseconds = 5000;
 
-        public async Task UpdatePlugin(ProgressContext ctx)
+        static string DataDirectory => Path.Combine("PluginData", "AIRedirector");
+
+        readonly List<Process> createdProcesses = [];
+        readonly List<Process> startedProcesses = [];
+        readonly Channel<ProcessOutput> processOutput = Channel.CreateUnbounded<ProcessOutput>(
+            new UnboundedChannelOptions
+            {
+                SingleReader = true,
+                SingleWriter = false,
+            });
+        ChildProcessManager? _childProcessManager;
+        AIRedirectorConfig config = new();
+        ILegendAiOutputBridge? legendOutput;
+        readonly UmaAiRawOutputWorkspace rawOutput = new();
+        readonly CancellationTokenSource outputCancellation = new();
+        Task? outputTask;
+        bool gameStarted;
+
+        string ConfigPath => Path.Combine(DataDirectory, "settings.json");
+
+        public void Initialize(IPluginContext context)
         {
-            var progress = ctx.AddTask($"[[{Name}]] 更新");
-
-            using var client = new HttpClient();
-            using var resp = await client.GetAsync($"https://api.github.com/repos/URA-Plugins/{Name}/releases/latest");
-            var json = await resp.Content.ReadAsStringAsync();
-            var jo = JObject.Parse(json);
-
-            var isLatest = ("v" + ((IPlugin)this).Version.ToString()).Equals("v" + jo["tag_name"]?.ToString());
-            if (isLatest)
+            Directory.CreateDirectory(DataDirectory);
+            config = AIRedirectorConfig.Load(ConfigPath);
+            if (context.IsPluginAvailable("LegendScenarioAnalyzer"))
             {
-                progress.Increment(progress.MaxValue);
-                progress.StopTask();
+                legendOutput = CreateLegendOutputBridge();
+                RegisterLegendDisplayIdAnalyzers(context);
+            }
+
+            var sendGameStatusDataDirectory = Path.Combine("PluginData", "SendGameStatusPlugin");
+            if (Directory.Exists(sendGameStatusDataDirectory))
+            {
+                foreach (var i in Directory.EnumerateFiles(sendGameStatusDataDirectory, "*.json", SearchOption.AllDirectories))
+                {
+                    if (Path.GetFileName(i) == "thisTurn.json")
+                    {
+                        File.WriteAllText(i, "{}");
+                    }
+                }
+            }
+
+            ValidateConfiguredPath("UAF", config.UAF, config.UAF_Path);
+            ValidateConfiguredPath("Cook", config.Cook, config.Cook_Path);
+            ValidateConfiguredPath("Mecha", config.Mecha, config.Mecha_Path);
+            ValidateConfiguredPath("Legend", config.Legend, config.Legend_Path);
+
+            if (config.UAF)
+                Trace.WriteLine($"UAF Path: {config.UAF_Path}");
+            if (config.Cook)
+                Trace.WriteLine($"Cook Path: {config.Cook_Path}");
+            if (config.Mecha)
+                Trace.WriteLine($"Mecha Path: {config.Mecha_Path}");
+            if (config.Legend)
+                Trace.WriteLine($"Legend Path: {config.Legend_Path}");
+
+            var manager = new ChildProcessManager();
+            _childProcessManager = manager;
+
+            if (config.UAF)
+                StartProcess(manager, "UAF", config.UAF_Path);
+            if (config.Cook)
+                StartProcess(manager, "Cook", config.Cook_Path);
+            if (config.Mecha)
+                StartProcess(manager, "Mecha", config.Mecha_Path);
+            if (config.Legend)
+                StartProcess(manager, "Legend", config.Legend_Path, applyToLegend: true);
+            outputTask = Task.Run(() => ConsumeProcessOutputAsync(context, outputCancellation.Token));
+        }
+
+        public ValueTask StartAsync(CancellationToken cancellationToken = default)
+        {
+            Volatile.Write(ref gameStarted, true);
+            return ValueTask.CompletedTask;
+        }
+
+        void StartProcess(
+            ChildProcessManager manager,
+            string name,
+            string path,
+            bool applyToLegend = false)
+        {
+            var process = new Process
+            {
+                StartInfo = UmaAiProcessStartInfo.Create(path)
+            };
+            process.OutputDataReceived += (_, e) => HandleOutput(e.Data, applyToLegend);
+            createdProcesses.Add(process);
+
+            if (!process.Start())
+                throw new InvalidOperationException($"无法启动 {name} AI 进程: {path}");
+
+            startedProcesses.Add(process);
+
+            manager.AddProcess(process);
+            process.BeginOutputReadLine();
+            // 只排空 stderr，防止管道写满阻塞 AI，不混入 stdout 解析。
+            process.BeginErrorReadLine();
+        }
+
+        void HandleOutput(string? line, bool applyToLegend = false)
+            => processOutput.Writer.TryWrite(new(line, applyToLegend));
+
+        async Task ConsumeProcessOutputAsync(IPluginContext context, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await foreach (var output in processOutput.Reader.ReadAllAsync(cancellationToken))
+                {
+                    if (!rawOutput.PublishLine(output.Line) ||
+                        !output.ApplyToLegend ||
+                        !Volatile.Read(ref gameStarted) ||
+                        string.IsNullOrEmpty(output.Line) ||
+                        Volatile.Read(ref legendOutput) is not { } bridge ||
+                        !bridge.ProcessLine(output.Line))
+                        continue;
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    _ = bridge.ApplyTargetDisplay(cancellationToken);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+            }
+            catch (Exception error)
+            {
+                context.ReportBackgroundFailure(error);
+            }
+            finally
+            {
+                while (processOutput.Reader.TryRead(out _))
+                {
+                }
+            }
+        }
+
+        static void ValidateConfiguredPath(string name, bool enabled, string path)
+        {
+            if (!enabled)
                 return;
-            }
-            progress.Increment(25);
 
-            var downloadUrl = jo["assets"][0]["browser_download_url"].ToString();
-            if (Config.Updater.IsGithubBlocked && !Config.Updater.ForceUseGithubToUpdate)
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                throw new FileNotFoundException($"{name} AI 已启用，但配置的程序路径不存在: {path}", path);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static ILegendAiOutputBridge CreateLegendOutputBridge() => new LegendAiOutputBuffer();
+
+        void RegisterLegendDisplayIdAnalyzers(IPluginContext context)
+        {
+            context.Analyzers.Register<SingleModeLegendCheckEventResponse>(
+                AnalyzerKind.Response,
+                [
+                    EndpointPattern.Regex(
+                        "/umamusume/single_mode_legend/(?:change_short_cut|check_event|cm_end|continue|exec_command|finish_claw_crane|gain_skills|legend_race_(?:continue|end|entry|out|start)|popularity_end|race_(?:end|entry|out))")
+                ],
+                invocation => SetLegendDisplayId(invocation.Payload.data?.chara_info),
+                priority: 0);
+            context.Analyzers.Register<SingleModeLegendLoadResponse>(
+                AnalyzerKind.Response,
+                [EndpointPattern.Exact("/umamusume/single_mode_legend/load")],
+                invocation => SetLegendDisplayId(
+                    invocation.Payload.data?.single_mode_load_common?.chara_info),
+                priority: 0);
+        }
+
+        ValueTask SetLegendDisplayId(SingleModeChara? chara)
+        {
+            if (chara is not null)
             {
-                downloadUrl = downloadUrl.Replace("https://", "https://gh.shuise.dev/");
+                Volatile.Read(ref legendOutput)?.SetTarget(
+                    chara.single_mode_chara_id,
+                    chara.turn);
             }
-            using var msg = await client.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead);
-            using var stream = await msg.Content.ReadAsStreamAsync();
-            var buffer = new byte[8192];
+            return ValueTask.CompletedTask;
+        }
+
+        public async Task ConfigPromptAsync(
+            IApplication application,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(application);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (application.TopRunnable is null &&
+                Environment.CurrentManagedThreadId != application.MainThreadId)
+                throw new InvalidOperationException(
+                    "AIRedirector 无法从非 UI thread 启动配置：Terminal.Gui 当前没有正在运行的 session。");
+
+            var draft = AIRedirectorConfig.Load(ConfigPath);
+            AIRedirectorConfig saved;
+            if (Environment.CurrentManagedThreadId == application.MainThreadId)
+            {
+                saved = RunConfigDialog(application, draft, cancellationToken);
+            }
+            else
+            {
+                var completion = new TaskCompletionSource<AIRedirectorConfig>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                application.Invoke(() =>
+                {
+                    try
+                    {
+                        completion.SetResult(RunConfigDialog(application, draft, cancellationToken));
+                    }
+                    catch (Exception ex)
+                    {
+                        completion.SetException(ex);
+                    }
+                });
+                saved = await completion.Task;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            saved.Save(ConfigPath);
+            config = saved;
+        }
+
+        static AIRedirectorConfig RunConfigDialog(
+            IApplication application,
+            AIRedirectorConfig draft,
+            CancellationToken cancellationToken)
+        {
             while (true)
             {
-                var read = await stream.ReadAsync(buffer);
-                if (read == 0)
-                    break;
-                progress.Increment(read / msg.Content.Headers.ContentLength ?? 1 * 0.5);
-            }
-            using var archive = new ZipArchive(stream);
-            archive.ExtractToDirectory(Path.Combine("Plugins", Name), true);
-            progress.Increment(25);
+                cancellationToken.ThrowIfCancellationRequested();
+                var action = RunConfigMenu(application, draft, cancellationToken);
+                if (action == ConfigAction.Save)
+                    return draft;
+                if (action == ConfigAction.Cancel)
+                    throw new OperationCanceledException("AIRedirector 配置已取消。", cancellationToken);
 
-            progress.StopTask();
-        }
-        [PluginSetting]
-        public bool UAF { get; set; } = false;
-        [PluginSetting]
-        public string UAF_Path { get; set; } = string.Empty;
-        [PluginSetting]
-        public bool Cook { get; set; } = false;
-        [PluginSetting]
-        public string Cook_Path { get; set; } = string.Empty;
-        [PluginSetting]
-        public bool Mecha { get; set; } = false;
-        [PluginSetting]
-        public string Mecha_Path { get; set; } = string.Empty;
-        [PluginSetting]
-        public bool Legend { get; set; } = false;
-        [PluginSetting]
-        public string Legend_Path { get; set; } = string.Empty;
-
-        readonly Dictionary<ScenarioType, Process> Processes = [];
-        ChildProcessManager? _childProcessManager;
-
-        public void Initialize()
-        {
-            foreach (var i in Directory.EnumerateFiles("./PluginData/SendGameStatusPlugin/", "*.json", SearchOption.AllDirectories))
-            {
-                if (Path.GetFileName(i) == "thisTurn.json")
+                var (scenario, path) = action switch
                 {
-                    File.WriteAllText(i, "{}");
+                    ConfigAction.EditUaf => ("UAF", draft.UAF_Path),
+                    ConfigAction.EditCook => ("Cook", draft.Cook_Path),
+                    ConfigAction.EditMecha => ("Mecha", draft.Mecha_Path),
+                    ConfigAction.EditLegend => ("Legend", draft.Legend_Path),
+                    _ => throw new UnreachableException(),
+                };
+                var edited = RunFilePicker(
+                    application,
+                    scenario,
+                    path,
+                    cancellationToken);
+                if (edited is null)
+                    continue;
+
+                switch (action)
+                {
+                    case ConfigAction.EditUaf:
+                        draft.UAF_Path = edited;
+                        break;
+                    case ConfigAction.EditCook:
+                        draft.Cook_Path = edited;
+                        break;
+                    case ConfigAction.EditMecha:
+                        draft.Mecha_Path = edited;
+                        break;
+                    case ConfigAction.EditLegend:
+                        draft.Legend_Path = edited;
+                        break;
                 }
-            }
-            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-            if (UAF && File.Exists(UAF_Path))
-            {
-                var uaf = new Process
-                {
-                    StartInfo = new ProcessStartInfo
-                    {
-                        FileName = UAF_Path,
-                        Arguments = string.Empty,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        StandardOutputEncoding = Encoding.GetEncoding("gbk")
-                    }
-                };
-                uaf.OutputDataReceived += (sender, e) =>
-                {
-                    if (UmamusumeResponseAnalyzer.UmamusumeResponseAnalyzer.Started && !string.IsNullOrEmpty(e.Data))
-                    {
-                        if (e.Data.Contains("运气指标") || e.Data.Contains("相谈"))
-                        {
-                            Console.WriteLine(e.Data);
-                        }
-                    }
-                };
-                Processes.Add(ScenarioType.UAF, uaf);
-                Trace.WriteLine($"UAF Path: {UAF_Path}");
-            }
-            if (Cook && File.Exists(Cook_Path))
-            {
-                var cook = new Process
-                {
-                    StartInfo = new ProcessStartInfo
-                    {
-                        FileName = Cook_Path,
-                        Arguments = string.Empty,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        StandardOutputEncoding = Encoding.GetEncoding("gbk")
-                    }
-                };
-                cook.OutputDataReceived += (sender, e) =>
-                {
-                    if (UmamusumeResponseAnalyzer.UmamusumeResponseAnalyzer.Started && !string.IsNullOrEmpty(e.Data))
-                    {
-                        if (!string.IsNullOrEmpty(e.Data) &&
-                        e.Data.Contains("手写逻辑")
-                        || e.Data.Contains("蒙特卡洛")
-                        || e.Data.Contains("运气指标")
-                        || (e.Data.Contains("速:") && e.Data.Contains("| 休息:"))
-                        || e.Data.Contains("先做料理"))
-                        {
-                            Console.WriteLine(e.Data);
-                        }
-                    }
-                };
-                Processes.Add(ScenarioType.Cook, cook);
-                Trace.WriteLine($"Cook Path: {Cook_Path}");
-            }
-            if (Mecha && File.Exists(Mecha_Path))
-            {
-                var mecha = new Process
-                {
-                    StartInfo = new ProcessStartInfo
-                    {
-                        FileName = Mecha_Path,
-                        Arguments = string.Empty,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    }
-                };
-                mecha.OutputDataReceived += (sender, e) =>
-                {
-                    if (UmamusumeResponseAnalyzer.UmamusumeResponseAnalyzer.Started && !string.IsNullOrEmpty(e.Data))
-                    {
-                        if (!string.IsNullOrEmpty(e.Data) &&
-                        e.Data.Contains("手写逻辑")
-                        || e.Data.Contains("蒙特卡洛")
-                        || e.Data.Contains("运气指标")
-                        || (e.Data.Contains("速:") && e.Data.Contains("| 休息:"))
-                        || e.Data.Contains("开启齿轮")
-                        || e.Data.Contains("级胸"))
-                        {
-                            Console.WriteLine(e.Data);
-                        }
-                    }
-                };
-                Processes.Add(ScenarioType.Mecha, mecha);
-                Trace.WriteLine($"Mecha Path: {Mecha_Path}");
-            }
-            if (Legend && File.Exists(Legend_Path))
-            {
-                var LegendDir = Path.GetDirectoryName(Path.GetFullPath(Legend_Path));
-                var legend = new Process
-                {
-                    StartInfo = new ProcessStartInfo
-                    {
-                        FileName = Legend_Path,
-                        Arguments = string.Empty,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        WorkingDirectory = LegendDir,
-                        StandardOutputEncoding = Encoding.GetEncoding("utf-8")
-                    }
-                };
-
-                legend.OutputDataReceived += (sender, e) =>
-                {
-                    if (UmamusumeResponseAnalyzer.UmamusumeResponseAnalyzer.Started && !string.IsNullOrEmpty(e.Data))
-                    {
-                        if (e.Data.Contains("O")) return;//丑陋的补丁，防止AI的当前心得内容回显
-                        if (!string.IsNullOrEmpty(e.Data) &&
-                         e.Data.Contains("速 :")
-                         || e.Data.Contains("耐 :")
-                         || e.Data.Contains("力 :")
-                         || e.Data.Contains("根 :")
-                         || e.Data.Contains("智 :")
-                         || e.Data.Contains("休息 :")
-                         || e.Data.Contains("AI建议")
-                         || e.Data.Contains("运气指标")
-                         || e.Data.Contains("评分预测")
-                         || e.Data.Contains("选择心得中：")
-                         || (e.Data.Contains("(红") || e.Data.Contains("(绿") || e.Data.Contains("(蓝")) 
-                         || e.Data.Contains("色第")
-                        //(红
-                        || (!e.Data.Contains("未知错误")&&e.Data.Contains("读取游戏信息json出错"))
-                        || e.Data.Contains("AI版本")
-                        ) 
-                        {
-                            Console.WriteLine(e.Data);
-                        }
-                        //Console.WriteLine(e.Data);
-                    }
-                };
-                Processes.Add(ScenarioType.Legend, legend);
-                Trace.WriteLine($"Legend Path: {Legend_Path}");
-            }
-
-            _childProcessManager = new ChildProcessManager();
-            foreach (var (_, process) in Processes)
-            {
-                process.Start();
-                _childProcessManager.AddProcess(process);
-                process.BeginOutputReadLine();
-                process.BeginErrorReadLine();
             }
         }
 
-        public void Dispose()
+        static ConfigAction RunConfigMenu(
+            IApplication application,
+            AIRedirectorConfig draft,
+            CancellationToken cancellationToken)
         {
-            foreach (var (_, process) in Processes)
+            using var dialog = new Dialog
             {
-                if (!process.HasExited)
+                Title = "AIRedirector 配置",
+                Width = 88,
+                Height = 14,
+            };
+            var action = ConfigAction.Cancel;
+            var items = new List<MenuItem>();
+
+            void AddScenario(
+                string name,
+                bool enabled,
+                string path,
+                Action<bool> setEnabled,
+                ConfigAction editAction)
+            {
+                var checkBox = new CheckBox
                 {
-                    process.Kill();
-                }
-                process.Dispose();
+                    Text = $"启用 {name}",
+                    Value = enabled ? CheckState.Checked : CheckState.UnChecked,
+                    CanFocus = false,
+                };
+                var pathItem = new MenuItem
+                {
+                    Title = $"{name} 路径",
+                    HelpText = path,
+                    Visible = enabled,
+                    Action = () =>
+                    {
+                        action = editAction;
+                        application.RequestStop(dialog);
+                    },
+                };
+                checkBox.ValueChanged += (_, _) =>
+                {
+                    var isEnabled = checkBox.Value == CheckState.Checked;
+                    setEnabled(isEnabled);
+                    pathItem.Visible = isEnabled;
+                };
+                items.Add(new MenuItem { CommandView = checkBox });
+                items.Add(pathItem);
             }
-            Processes.Clear();
-            _childProcessManager?.Dispose();
+
+            AddScenario("UAF", draft.UAF, draft.UAF_Path, value => draft.UAF = value, ConfigAction.EditUaf);
+            AddScenario("Cook", draft.Cook, draft.Cook_Path, value => draft.Cook = value, ConfigAction.EditCook);
+            AddScenario("Mecha", draft.Mecha, draft.Mecha_Path, value => draft.Mecha = value, ConfigAction.EditMecha);
+            AddScenario("Legend", draft.Legend, draft.Legend_Path, value => draft.Legend = value, ConfigAction.EditLegend);
+            items.Add(new MenuItem("保存", action: () =>
+            {
+                action = ConfigAction.Save;
+                application.RequestStop(dialog);
+            }));
+            items.Add(new MenuItem("取消", action: () => application.RequestStop(dialog)));
+
+            var menu = new Menu(items)
+            {
+                Height = Dim.Fill(),
+            };
+            dialog.Add(menu);
+            items[0].SetFocus();
+            using (cancellationToken.Register(
+                       () => application.Invoke(() => application.RequestStop(dialog))))
+                application.Run(dialog);
+            cancellationToken.ThrowIfCancellationRequested();
+            return action;
+        }
+
+        static string? RunFilePicker(
+            IApplication application,
+            string scenario,
+            string path,
+            CancellationToken cancellationToken)
+        {
+            using var picker = new OpenDialog
+            {
+                Title = $"选择 {scenario} UmaAI.exe",
+                OpenMode = OpenMode.File,
+                MustExist = true,
+                AllowsMultipleSelection = false,
+                AllowedTypes = [new AllowedType("UmaAI.exe", [".exe"])],
+            };
+            if (!string.IsNullOrWhiteSpace(path))
+                picker.Path = path;
+
+            using (cancellationToken.Register(
+                       () => application.Invoke(() => application.RequestStop(picker))))
+                application.Run(picker);
+            cancellationToken.ThrowIfCancellationRequested();
+            return picker.Canceled ? null : picker.Path;
+        }
+
+        enum ConfigAction
+        {
+            Cancel,
+            Save,
+            EditUaf,
+            EditCook,
+            EditMecha,
+            EditLegend,
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _ = processOutput.Writer.TryComplete();
+            var errors = new List<Exception>();
+            bool Capture(Action action)
+            {
+                try
+                {
+                    action();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(ex);
+                    return false;
+                }
+            }
+
+            Capture(outputCancellation.Cancel);
+            try
+            {
+                if (outputTask is not null)
+                    await outputTask.ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                errors.Add(error);
+            }
+            Capture(outputCancellation.Dispose);
+            var legendBridge = Interlocked.Exchange(ref legendOutput, null);
+            var started = startedProcesses.ToArray();
+            startedProcesses.Clear();
+            var created = createdProcesses.ToArray();
+            createdProcesses.Clear();
+            var manager = _childProcessManager;
             _childProcessManager = null;
+            var managerDisposed = manager is null;
+            try
+            {
+                foreach (var process in started)
+                    Capture(() =>
+                    {
+                        if (!process.HasExited)
+                            process.Kill();
+                    });
+
+                if (manager is not null)
+                    managerDisposed = Capture(manager.Dispose);
+
+                foreach (var process in started)
+                    Capture(() =>
+                    {
+                        if (!process.WaitForExit(ProcessExitWaitMilliseconds))
+                        {
+                            throw new TimeoutException(
+                                $"UmaAI 子进程 '{process.StartInfo.FileName}' 在终止请求后 " +
+                                $"{ProcessExitWaitMilliseconds} ms 内未退出；未执行无界 WaitForExit，" +
+                                "stdout handler 可能尚未排空。");
+                        }
+
+                        process.WaitForExit();
+                    });
+            }
+            finally
+            {
+                foreach (var process in created)
+                    Capture(process.Dispose);
+                if (!managerDisposed && manager is not null)
+                    Capture(manager.Dispose);
+                if (legendBridge is not null)
+                    Capture(legendBridge.Dispose);
+                Capture(rawOutput.Dispose);
+            }
+
+            Exception? failure = errors.Count == 0
+                ? null
+                : new AggregateException("AIRedirector 清理失败。", errors);
+            if (failure is not null)
+                throw failure;
         }
+
+        readonly record struct ProcessOutput(string? Line, bool ApplyToLegend);
+    }
+
+    internal interface ILegendAiOutputBridge : IDisposable
+    {
+        bool ProcessLine(string? rawLine);
+        void SetTarget(int singleModeCharaId, int turn);
+        bool ApplyTargetDisplay(CancellationToken cancellationToken);
     }
 }
